@@ -16,7 +16,7 @@ button { padding: 6px 14px; cursor: pointer; font-size: 13px; }
 table { border-collapse: collapse; width: 100%; font-size: 12px; }
 th, td { border: 1px solid #e0e0e0; padding: 3px 6px; text-align: left; vertical-align: top; }
 th { background: #f5f5f5; white-space: nowrap; }
-.ok { color: #0a7d2c; } .err { color: #c00; }
+.ok { color: #0a7d2c; } .err { color: #c00; } .warn { color: #a15c00; }
 .muted { color: #777; font-size: 12px; }
 pre { background: #f7f7f7; padding: 10px; border-radius: 6px; white-space: pre-wrap; word-break: break-all; font-size: 12px; }
 .pill { padding: 1px 8px; border-radius: 10px; font-size: 11px; white-space: nowrap; }
@@ -40,8 +40,32 @@ pre { background: #f7f7f7; padding: 10px; border-radius: 6px; white-space: pre-w
 
 <div class="card">
   <h2>上传试传（浏览器 → 本服务 → 经延迟代理 → 目标，读取回执）</h2>
-  <input type="file" id="file"> <button id="upBtn">开始试传</button> <span id="upStatus"></span>
+  <div style="margin-bottom:6px">
+    <input type="file" id="file"> <button id="upBtn">普通试传</button> <span id="upStatus"></span>
+  </div>
+  <div class="muted" style="margin-bottom:8px">普通试传不带上传号，行为与之前一致（只校验字节数/SHA-256 回执）。</div>
   <pre id="upResult" style="display:none"></pre>
+
+  <div style="border-top:1px dashed #ddd; padding-top:10px">
+    <h2 style="display:inline-block; margin-right:10px">可确认重试试传 <span class="muted">（单文件 ≤ 1 MiB）</span></h2>
+    <div style="margin:6px 0">
+      <label style="width:auto">上传号</label>
+      <input id="uploadId" size="40" placeholder="留空则自动生成">
+      <button id="genIdBtn" title="生成新的上传号">新号</button>
+    </div>
+    <div style="margin:6px 0">
+      <label style="width:auto"><input type="checkbox" id="simulateLoss"> 模拟首次提交后丢失回执（接收端登记但不回执）</label>
+    </div>
+    <div style="margin:6px 0">
+      <input type="file" id="idFile"> <button id="idUpBtn">按上传号发送</button>
+      <button id="retryBtn" disabled title="用同一上传号与最近一次的文件内容重发">按原号重试</button>
+      <span id="idStatus"></span>
+    </div>
+    <div id="idStateWrap" style="margin-top:8px"></div>
+    <pre id="idResult" style="display:none"></pre>
+    <div class="muted">未确认（发送完毕但没收到可校验的回执）不会显示成功；用“按原号重试”重发，
+      接收端同号同内容返回首次回执（不重复收件），同号异内容返回冲突。</div>
+  </div>
 </div>
 
 <div class="card">
@@ -146,6 +170,106 @@ async function doUpload() {
   }
 }
 
+const STATUS_TEXT = {
+  confirmed: ["已确认", "ok"],
+  unconfirmed: ["未确认（回执未到/无效）", "warn"],
+  conflict: ["冲突（同号异内容）", "err"],
+  too_large: ["超限，未发送", "err"],
+  not_sent: ["未发出", "err"],
+  invalid_upload_id: ["上传号非法", "err"],
+};
+const STATUS_HINT = {
+  confirmed: "接收端已持久登记本次收件并返回可校验回执。",
+  unconfirmed: "文件已发送完毕但没有收到可校验回执；接收端是否登记未知，请按原号重试。",
+  conflict: "该上传号已被另一份内容占用；本次内容未被登记，请换新号或核对文件。",
+  too_large: "单文件最多 1 MiB，本次一个字节都未发送。",
+};
+
+let lastIdUpload = null;  // {id, file} —— “按原号重试”使用原号与原文件
+
+function newUploadId() {
+  const b = new Uint8Array(12);
+  crypto.getRandomValues(b);
+  return "up-" + Array.from(b, x => x.toString(16).padStart(2, "0")).join("");
+}
+
+function setState(d, httpStatus) {
+  const [text, cls] = STATUS_TEXT[d.status] || ["未知状态", "err"];
+  const bits = [];
+  if (d.upload_id) bits.push(`上传号 <code>${esc(d.upload_id)}</code>`);
+  bits.push(`<span class="${cls}">${text}</span>`);
+  if (d.receipt_id) bits.push(`receipt_id <code>${esc(d.receipt_id)}</code>`);
+  if (d.sha256) bits.push(`SHA-256 <code>${esc(d.sha256)}</code>`);
+  if (d.status === "unconfirmed" || d.status === "not_sent")
+    bits.push(`<span class="warn">${esc(STATUS_HINT[d.status])}</span>`);
+  else if (STATUS_HINT[d.status]) bits.push(`<span class="muted">${esc(STATUS_HINT[d.status])}</span>`);
+  if (d.error) bits.push(`<span class="err">${esc(d.error)}</span>`);
+  $("idStateWrap").innerHTML = bits.join(" · ");
+  const el = $("idResult");
+  if (d && Object.keys(d).length) {
+    el.style.display = "block";
+    el.textContent = JSON.stringify(d, null, 2);
+  }
+}
+
+async function sendWithId(file, id, simulateLoss) {
+  const fd = new FormData();
+  fd.append("file", file, file.name);
+  fd.append("upload_id", id);
+  if (simulateLoss) fd.append("simulate_loss", "true");
+  const r = await fetch("/api/test-upload", {method: "POST", body: fd});
+  let d;
+  try { d = await r.json(); } catch { d = {ok: false, status: "unconfirmed", error: "HTTP " + r.status}; }
+  return d;
+}
+
+async function doIdUpload(useLast) {
+  let file, id, simulateLoss;
+  if (useLast) {
+    if (!lastIdUpload) return;
+    file = lastIdUpload.file;
+    id = lastIdUpload.id;
+    simulateLoss = false;  // 重试时不再要求丢回执
+  } else {
+    file = $("idFile").files[0];
+    if (!file) { alert("请先选择文件"); return; }
+    if (file.size > 1024 * 1024) {
+      setState({status: "too_large", upload_id: $("uploadId").value.trim(), error: "单文件最多 1 MiB"});
+      return;
+    }
+    id = $("uploadId").value.trim() || newUploadId();
+    $("uploadId").value = id;
+    simulateLoss = $("simulateLoss").checked;
+  }
+  $("idUpBtn").disabled = true;
+  $("retryBtn").disabled = true;
+  $("idStatus").textContent = useLast ? `按原号重试中（${fmtNum(file.size)} 字节）…`
+                                      : `发送中（${fmtNum(file.size)} 字节）…`;
+  $("idResult").style.display = "none";
+  try {
+    const d = await sendWithId(file, id, simulateLoss);
+    lastIdUpload = {id, file};  // 无论结果如何都保留，便于原号重试
+    $("idStatus").textContent = "";
+    setState(d);
+  } catch (e) {
+    setState({status: "unconfirmed", upload_id: id,
+              error: `请求失败（无法判断接收端是否已收件）：${e.message}`});
+    $("idStatus").textContent = "";
+  } finally {
+    $("idUpBtn").disabled = false;
+    $("retryBtn").disabled = !lastIdUpload;
+    refresh();
+  }
+}
+
+function resetIdForm() {
+  $("uploadId").value = newUploadId();
+  $("simulateLoss").checked = false;
+  $("idStateWrap").innerHTML = "";
+  $("idResult").style.display = "none";
+  $("idStatus").textContent = "";
+}
+
 async function clearHistory() {
   await fetch("/api/history/clear", {method: "POST"});
   refresh();
@@ -153,7 +277,11 @@ async function clearHistory() {
 
 $("saveBtn").onclick = saveConfig;
 $("upBtn").onclick = doUpload;
+$("idUpBtn").onclick = () => doIdUpload(false);
+$("retryBtn").onclick = () => doIdUpload(true);
+$("genIdBtn").onclick = resetIdForm;
 $("clearBtn").onclick = clearHistory;
+resetIdForm();
 loadConfig();
 refresh();
 setInterval(refresh, 1000);

@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
-"""端到端自测：验证延迟代理的关键语义。
+"""端到端自测：验证延迟代理与上传号幂等重试的关键语义。
 
 前置（见 README）：
-  * 示例接收端监听 127.0.0.1:19000
+  * 示例接收端监听 127.0.0.1:19000，只读状态端口 127.0.0.1:19001
   * 代理网页/API 在 127.0.0.1:18000，代理 TCP 监听 127.0.0.1:17000
 
 运行：python3 tests/selftest.py
-可用环境变量覆盖：WEB_URL / PROXY_HOST / PROXY_PORT / TARGET
+可用环境变量覆盖：WEB_URL / PROXY_HOST / PROXY_PORT / TARGET / STATUS_URL
 """
 from __future__ import annotations
 
 import asyncio
 import hashlib
 import os
+import secrets
 import socket
 import struct
 import sys
@@ -24,6 +25,7 @@ WEB = os.environ.get("WEB_URL", "http://127.0.0.1:18000")
 PROXY_HOST = os.environ.get("PROXY_HOST", "127.0.0.1")
 PROXY_PORT = int(os.environ.get("PROXY_PORT", "17000"))
 TARGET_HOST, TARGET_PORT = os.environ.get("TARGET", "127.0.0.1:19000").rsplit(":", 1)
+STATUS = os.environ.get("STATUS_URL", "http://127.0.0.1:19001")
 
 failures: list[str] = []
 
@@ -32,6 +34,10 @@ def check(name: str, cond: bool, detail: str = ""):
     print(f"[{'ok ' if cond else 'FAIL'}] {name}" + (f"  {detail}" if detail else ""))
     if not cond:
         failures.append(name)
+
+
+def new_id(prefix="selftest"):
+    return f"{prefix}-{secrets.token_hex(8)}"
 
 
 async def set_cfg(client: httpx.AsyncClient, *, up: float, down: float):
@@ -49,6 +55,21 @@ async def upload(client: httpx.AsyncClient, payload: bytes, name="blob.bin"):
     r = await client.post("/api/test-upload", files={"file": (name, payload)})
     r.raise_for_status()
     return r.json()
+
+
+async def upload_id(client: httpx.AsyncClient, payload: bytes, upload_id: str,
+                    *, simulate_loss: bool = False, name="blob.bin"):
+    data = {"upload_id": upload_id}
+    if simulate_loss:
+        data["simulate_loss"] = "true"
+    r = await client.post("/api/test-upload", files={"file": (name, payload)},
+                          data=data)
+    return r.status_code, r.json()
+
+
+async def registry(status: httpx.AsyncClient, upload_id: str):
+    r = await status.get(f"/uploads/{upload_id}")
+    return r.json() if r.status_code == 200 else None
 
 
 async def find_conn(client: httpx.AsyncClient, up_bytes: int, retries: int = 30):
@@ -155,6 +176,117 @@ async def main():
             active_ids = {c["id"] for c in (await client.get("/api/connections")).json()["active"]}
             check("reset connection released from active set", rst_conn["id"] not in active_ids,
                   f"state={rst_conn['state']} error={rst_conn['error']}")
+
+        await set_cfg(client, up=300, down=300)  # 恢复默认
+
+        # ------------------------------------------------------------------
+        # 以下验证“上传号 + 按原号重试”语义（需要示例接收端的状态端口）
+        # ------------------------------------------------------------------
+        async with httpx.AsyncClient(base_url=STATUS, timeout=10) as status:
+            try:
+                health = (await status.get("/health")).json()
+            except Exception as exc:
+                check("receiver status endpoint reachable", False, str(exc))
+                health = None
+            if health is not None:
+                check("receiver status endpoint reachable", health.get("ok") is True,
+                      str(health))
+
+        await set_cfg(client, up=120, down=120)
+
+        # 6. 普通试传依旧不登记（上传号模式之外行为不变）
+        plain = await upload(client, b"legacy-mode-payload")
+        check("legacy upload still returns ok", plain.get("ok") is True, str(plain)[:200])
+        check("legacy receipt has no upload_id",
+              "upload_id=" not in plain.get("receipt", ""), plain.get("receipt", ""))
+
+        # 7. 在途回执丢失 -> 未确认；按原号重试 -> 返回原回执，仅一份收件
+        loss_id = new_id("loss")
+        payload = os.urandom(300 * 1024)
+        sha = hashlib.sha256(payload).hexdigest()
+        code, lost = await upload_id(client, payload, loss_id, simulate_loss=True)
+        check("lost-receipt upload returns http 200", code == 200, f"http {code}")
+        check("lost receipt -> status unconfirmed", lost.get("status") == "unconfirmed",
+              str(lost)[:300])
+        check("lost receipt -> ok is false (no false success)",
+              lost.get("ok") is False, str(lost)[:200])
+        check("lost receipt -> bytes were fully sent",
+              lost.get("bytes_sent") == len(payload), str(lost.get("bytes_sent")))
+        async with httpx.AsyncClient(base_url=STATUS, timeout=10) as status:
+            reg = await registry(status, loss_id)
+            check("receiver persisted the upload despite lost receipt", reg is not None,
+                  str(reg)[:200])
+            entries_before = (await status.get("/uploads")).json().get("count")
+
+            code, retried = await upload_id(client, payload, loss_id)
+            check("retry with original id -> http 200", code == 200, f"http {code}")
+            check("retry with original id -> confirmed",
+                  retried.get("status") == "confirmed" and retried.get("ok") is True,
+                  str(retried)[:300])
+            check("retry returns original receipt_id",
+                  reg is not None and retried.get("receipt_id") == reg.get("receipt_id"),
+                  f"{retried.get('receipt_id')} vs {reg and reg.get('receipt_id')}")
+            check("retry receipt sha256 matches", sha in retried.get("receipt", ""),
+                  retried.get("receipt", ""))
+            reg_after = await registry(status, loss_id)
+            entries_after = (await status.get("/uploads")).json().get("count")
+            check("retry did not create a second record",
+                  entries_after == entries_before and reg_after == reg,
+                  f"{entries_before} -> {entries_after}")
+
+            # 8. 同号异内容 -> 冲突，且不改写已登记记录
+            other = os.urandom(1024)
+            code, conflict = await upload_id(client, other, loss_id)
+            check("same id + different content -> conflict",
+                  conflict.get("status") == "conflict" and conflict.get("ok") is False,
+                  str(conflict)[:300])
+            reg_conflict = await registry(status, loss_id)
+            check("conflict did not overwrite stored record",
+                  reg_conflict == reg, str(reg_conflict)[:200])
+            entries_conflict = (await status.get("/uploads")).json().get("count")
+            check("conflict did not add a record", entries_conflict == entries_before,
+                  f"{entries_before} -> {entries_conflict}")
+
+            # 9. 并发同号同内容：全部确认，且只登记一条
+            race_id = new_id("race")
+            race_payload = os.urandom(128 * 1024)
+            results = await asyncio.gather(
+                *(upload_id(client, race_payload, race_id) for _ in range(6)))
+            statuses = [d.get("status") for _, d in results]
+            check("concurrent same-id uploads all confirmed",
+                  statuses == ["confirmed"] * 6, str(statuses))
+            receipt_ids = {d.get("receipt_id") for _, d in results}
+            check("concurrent same-id uploads share one receipt",
+                  len(receipt_ids) == 1, str(receipt_ids))
+            race_reg = await registry(status, race_id)
+            check("concurrent same-id uploads stored once",
+                  race_reg is not None
+                  and race_reg.get("sha256") == hashlib.sha256(race_payload).hexdigest()
+                  and len({d.get("receipt_id") for _, d in results}) == 1,
+                  str(race_reg)[:200])
+
+        # 10. 单文件 1 MiB 上限：超限不发送、不登记
+        big_id = new_id("big")
+        big = os.urandom(1024 * 1024 + 1)
+        code, big_res = await upload_id(client, big, big_id)
+        check("over-1MiB by upload id -> status too_large",
+              big_res.get("status") == "too_large", str(big_res)[:200])
+        check("over-1MiB sent nothing", big_res.get("bytes_sent") == 0,
+              str(big_res.get("bytes_sent")))
+        async with httpx.AsyncClient(base_url=STATUS, timeout=10) as status:
+            check("over-1MiB not registered",
+                  await registry(status, big_id) is None)
+        # 恰好 1 MiB 可以通过
+        exact_id = new_id("exact")
+        exact = os.urandom(1024 * 1024)
+        code, exact_res = await upload_id(client, exact, exact_id)
+        check("exactly 1 MiB confirmed",
+              exact_res.get("status") == "confirmed" and exact_res.get("ok") is True,
+              str(exact_res)[:250])
+
+        # 11. 非法上传号被拒绝
+        code, bad = await upload_id(client, b"x", "bad id with spaces")
+        check("invalid upload_id rejected with 400", code == 400, f"http {code}")
 
         await set_cfg(client, up=300, down=300)  # 恢复默认
 

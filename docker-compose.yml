@@ -3,8 +3,20 @@ services:
     build: ./receiver
     environment:
       PORT: "9000"
+      DB_PATH: /data/uploads.db
+      STATUS_HOST: 127.0.0.1
+      STATUS_PORT: "9001"        # 仅容器/本机内可访问的只读登记查询
+      # SIMULATE_RECEIPT_LOSS: "1"  # 可选：所有新建登记都丢回执（也可用网页勾选）
     expose:
       - "9000"
+    volumes:
+      - receiver-data:/data      # 上传号登记持久化：容器重启后仍在
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9001/health', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
 
   proxy:
     build: ./proxy
@@ -19,4 +31,8 @@ services:
       - "8000:8000"              # 网页 / API
       - "7000:7000"              # TCP 延迟代理（可直接对接设备/客户端）
     depends_on:
-      - receiver
+      receiver:
+        condition: service_healthy
+
+volumes:
+  receiver-data:
